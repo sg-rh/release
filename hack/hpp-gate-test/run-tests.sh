@@ -78,7 +78,7 @@ Invoke() {
         set -euxo pipefail; shopt -s inherit_errexit 2>/dev/null || true
         source "${HERE}/fake-oc.sh"
         source "${STATE_DIR}/tickimpl"
-        source "${HERE}/functions.sh"
+        source "${FUNCS:-${HERE}/functions.sh}"
         WaitHppCsiHealthy
     ) > "${STATE_DIR}/out.log" 2>&1
 }
@@ -174,6 +174,37 @@ NewScenario
 Items "$(PoolDeploy hpp-pool-local-node1 node1)" "$(PoolDeploy hpp-pool-local-node2 node2)" \
     "$(PoolDeploy hpp-pool-local-node3 node3)" > "${STATE_DIR}/deployments.json"
 Invoke; Check "a complete, fully rolled out pool set passes" 0 "$?"
+
+###############################################################################
+echo; echo "10. A realistically large namespace"
+echo "    (openshift-cnv is big enough that passing these documents as jq"
+echo "     arguments fails with ARG_MAX, and xtrace copies every byte to the log)"
+NewScenario
+# Pad to several MB: macOS ARG_MAX is ~1MB, Linux ~2MB, so 4MB clears both.
+PAD="$(jq -nr '[range(0;20000)] | map("x") | join("")')"   # 20 KB
+{
+    printf '{"items":['
+    for n in node1 node2 node3; do
+        PoolDeploy "hpp-pool-local-${n}" "${n}" | tr -d '\n'
+        printf ','
+    done
+    for i in $(seq 1 200); do
+        jq -nc --arg p "${PAD}" --arg i "$i" \
+            '{metadata:{name:("filler-"+$i),annotations:{blob:$p}},spec:{},status:{}}'
+        [[ "$i" == 200 ]] || printf ','
+    done
+    printf ']}'
+} | tr -d '\n' > "${STATE_DIR}/deployments.json"
+printf '  fixture size: %s bytes\n' "$(wc -c < "${STATE_DIR}/deployments.json" | tr -d ' ')"
+Invoke; rc=$?
+printf '  xtrace log for this scenario: %s lines / %s bytes\n' \
+    "$(wc -l < "${STATE_DIR}/out.log" | tr -d ' ')" "$(wc -c < "${STATE_DIR}/out.log" | tr -d ' ')"
+Check "a multi-megabyte namespace does not break the read" 0 "${rc}"
+InLog 'Argument list too long'; if (( $? == 0 )); then
+    printf '  FAIL  no ARG_MAX failure in the log\n'; FAIL=$(( FAIL + 1 ))
+else
+    printf '  PASS  no ARG_MAX failure in the log\n'; PASS=$(( PASS + 1 ))
+fi
 
 ###############################################################################
 echo; echo "9. Guards still short-circuit on confirmed absence"
