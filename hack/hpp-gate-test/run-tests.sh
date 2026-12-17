@@ -35,6 +35,22 @@ CsiPod() { # name node
          spec:{nodeName:$node}}'
 }
 Items() { local i; i="$(printf '%s,' "$@")"; printf '{"items":[%s]}' "${i%,}"; }
+# Independent oracle for the operator's deployment label, so the tests do not
+# check the gate's jq FNV-1a against itself.
+HppLabel() {
+    python3 -I -c '
+import sys
+n = sys.argv[1]
+if len(n) + 4 <= 63:
+    print(n + "-hpp")
+else:
+    h = 2166136261
+    for b in n.encode():
+        h ^= b
+        h = (h * 16777619) & 0xffffffff
+    print(n[:50] + "-" + format(h, "08x") + "-hpp")
+' "$1"
+}
 ThreeCsiPods() {
     Items "$(CsiPod csi-a node1)" "$(CsiPod csi-b node2)" "$(CsiPod csi-c node3)"
 }
@@ -239,20 +255,33 @@ Invoke; Check "a failed restart stops prep instead of passing on the old revisio
 InDiag 'could not restart HPP pool deployment'; Assert "diagnostics name the failed restart" $?
 
 ###############################################################################
-echo; echo "13. Two long pool names share a 50-character truncated prefix"
-echo "    (prefix matching stops being one-to-one, so completeness is unknowable)"
+echo; echo "13. Two long pool names sharing a 50-character prefix, both deployed"
+echo "    (their hashes differ, so exact labels must tell them apart)"
 NewScenario
 LONG_A="$(printf 'pool-%055d-aaa' 1)"   # > 59 chars, so the label is truncated
 LONG_B="$(printf 'pool-%055d-bbb' 1)"   # identical for the first 50 characters
+LAB_A="$(HppLabel "${LONG_A}")"; LAB_B="$(HppLabel "${LONG_B}")"
+test "${LAB_A}" != "${LAB_B}"; Assert "the oracle gives the two pools different labels" $?
 printf '{"spec":{"storagePools":[{"name":"%s","pvcTemplate":{}},{"name":"%s","pvcTemplate":{}}]},"status":{}}' \
     "${LONG_A}" "${LONG_B}" > "${STATE_DIR}/hpp.json"
-SHARED_LABEL="$(printf '%s' "${LONG_A}" | cut -c1-50)-deadbeef"
-Items "$(PoolDeploy hpp-pool-a-node1 node1 "${SHARED_LABEL}")" \
-    "$(PoolDeploy hpp-pool-a-node2 node2 "${SHARED_LABEL}")" \
-    "$(PoolDeploy hpp-pool-a-node3 node3 "${SHARED_LABEL}")" > "${STATE_DIR}/deployments.json"
-Invoke; Check "an ambiguous prefix blocks instead of letting one pool cover the other" 1 "$?"
-InDiag 'matches more than one declared pool'; Assert "diagnostics explain the ambiguity" $?
+Items "$(PoolDeploy hpp-pool-a1 node1 "${LAB_A}")" "$(PoolDeploy hpp-pool-a2 node2 "${LAB_A}")" \
+    "$(PoolDeploy hpp-pool-a3 node3 "${LAB_A}")" "$(PoolDeploy hpp-pool-b1 node1 "${LAB_B}")" \
+    "$(PoolDeploy hpp-pool-b2 node2 "${LAB_B}")" "$(PoolDeploy hpp-pool-b3 node3 "${LAB_B}")" \
+    > "${STATE_DIR}/deployments.json"
+Invoke; Check "two correctly deployed long-named pools pass" 0 "$?"
 
+###############################################################################
+echo; echo "15. A stale group shares the prefix but not the hash"
+echo "    (only one long pool is declared, so no ambiguity to fall back on)"
+NewScenario
+LONG_A="$(printf 'pool-%055d-aaa' 1)"
+printf '{"spec":{"storagePools":[{"name":"%s","pvcTemplate":{}}]},"status":{}}' \
+    "${LONG_A}" > "${STATE_DIR}/hpp.json"
+STALE_LABEL="$(printf '%s' "${LONG_A}" | cut -c1-50)-deadbeef-hpp"
+Items "$(PoolDeploy hpp-pool-s1 node1 "${STALE_LABEL}")" "$(PoolDeploy hpp-pool-s2 node2 "${STALE_LABEL}")" \
+    "$(PoolDeploy hpp-pool-s3 node3 "${STALE_LABEL}")" > "${STATE_DIR}/deployments.json"
+Invoke; Check "a stale group with the wrong hash does not satisfy the declared pool" 1 "$?"
+InDiag 'has no deployment at all'; Assert "diagnostics name the unsatisfied pool" $?
 ###############################################################################
 echo; echo "14. The preliminary rollout phase respects its budget"
 echo "    (each remaining deployment must not get a fresh minimum wait)"
