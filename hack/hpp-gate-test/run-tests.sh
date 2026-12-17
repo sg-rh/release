@@ -239,6 +239,33 @@ Invoke; Check "a failed restart stops prep instead of passing on the old revisio
 InDiag 'could not restart HPP pool deployment'; Assert "diagnostics name the failed restart" $?
 
 ###############################################################################
+echo; echo "13. Two long pool names share a 50-character truncated prefix"
+echo "    (prefix matching stops being one-to-one, so completeness is unknowable)"
+NewScenario
+LONG_A="$(printf 'pool-%055d-aaa' 1)"   # > 59 chars, so the label is truncated
+LONG_B="$(printf 'pool-%055d-bbb' 1)"   # identical for the first 50 characters
+printf '{"spec":{"storagePools":[{"name":"%s","pvcTemplate":{}},{"name":"%s","pvcTemplate":{}}]},"status":{}}' \
+    "${LONG_A}" "${LONG_B}" > "${STATE_DIR}/hpp.json"
+SHARED_LABEL="$(printf '%s' "${LONG_A}" | cut -c1-50)-deadbeef"
+Items "$(PoolDeploy hpp-pool-a-node1 node1 "${SHARED_LABEL}")" \
+    "$(PoolDeploy hpp-pool-a-node2 node2 "${SHARED_LABEL}")" \
+    "$(PoolDeploy hpp-pool-a-node3 node3 "${SHARED_LABEL}")" > "${STATE_DIR}/deployments.json"
+Invoke; Check "an ambiguous prefix blocks instead of letting one pool cover the other" 1 "$?"
+InDiag 'matches more than one declared pool'; Assert "diagnostics explain the ambiguity" $?
+
+###############################################################################
+echo; echo "14. The preliminary rollout phase respects its budget"
+echo "    (each remaining deployment must not get a fresh minimum wait)"
+NewScenario
+Items "$(PoolDeploy hpp-pool-local-node1 node1)" "$(PoolDeploy hpp-pool-local-node2 node2)" \
+    "$(PoolDeploy hpp-pool-local-node3 node3)" > "${STATE_DIR}/deployments.json"
+touch "${STATE_DIR}/slow-rollout"
+Invoke; rc=$?
+rolloutCalls="$(grep -c 'rollout status deployment/hpp-pool-' "${STATE_DIR}/rollouts.log")"
+printf '  rollout status calls: %s (300s budget, 200s per call, 3 deployments)\n' "${rolloutCalls}"
+test "${rolloutCalls}" -lt 3; Assert "the phase stops at the budget rather than waiting on all three" $?
+Check "the readiness gate still decides the outcome" 0 "${rc}"
+###############################################################################
 echo; echo "9. Guards still short-circuit on confirmed absence"
 NewScenario; touch "${STATE_DIR}/no-operator"
 Invoke; Check "HPP operator absent -> skip" 0 "$?"

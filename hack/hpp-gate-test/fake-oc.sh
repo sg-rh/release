@@ -28,6 +28,14 @@ oc() {
         return 0
     fi
 
+    # Simulate a rollout that eats the phase budget, so the preliminary loop's
+    # cap can be checked. Advances the shell clock the gate measures against.
+    if [[ "${joined}" == *"rollout status"*"deployment/hpp-pool-"* && -e "${STATE_DIR}/slow-rollout" ]]; then
+        printf '%s\n' "${joined}" >> "${STATE_DIR}/rollouts.log"
+        SECONDS=$(( SECONDS + 200 ))
+        return 1
+    fi
+
     case "${joined}" in
         *"rollout restart"*|*"rollout status"*)
             printf '%s\n' "${joined}" >> "${STATE_DIR}/rollouts.log"
