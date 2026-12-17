@@ -10,6 +10,24 @@
 oc() {
     local joined="$*"
 
+    # A real `rollout restart` bumps .metadata.generation, which is what the
+    # gate's baseline check looks for. Simulate that, so a scenario cannot pass
+    # the gate without the restart having actually happened.
+    if [[ "${joined}" == *"rollout restart"*"deployment/hpp-pool-"* ]]; then
+        printf '%s\n' "${joined}" >> "${STATE_DIR}/rollouts.log"
+        [[ -e "${STATE_DIR}/restart-fail" ]] && { printf 'fake-oc: restart rejected\n' >&2; return 1; }
+        local target="${joined##*deployment/}"; target="${target%% *}"
+        local tmp; tmp="$(mktemp)"
+        jq --arg n "${target}" '
+            .items |= map(
+                if .metadata.name == $n then
+                    .metadata.generation += 1
+                    | .status.observedGeneration = .metadata.generation
+                else . end)' "${STATE_DIR}/deployments.json" > "${tmp}" \
+            && mv "${tmp}" "${STATE_DIR}/deployments.json"
+        return 0
+    fi
+
     case "${joined}" in
         *"rollout restart"*|*"rollout status"*)
             printf '%s\n' "${joined}" >> "${STATE_DIR}/rollouts.log"

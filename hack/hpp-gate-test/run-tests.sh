@@ -19,7 +19,7 @@ PoolDeploy() { # name node [pool] [gen] [obsGen] [specReplicas] [statusReplicas]
         --argjson gen "${4:-2}" --argjson obs "${5:-2}" --argjson rep "${6:-1}" \
         --argjson srep "${7:-1}" --argjson upd "${8:-1}" --argjson rdy "${9:-1}" \
         --argjson avl "${10:-1}" --argjson unav "${11:-0}" '
-        {metadata:{name:$name,generation:$gen,labels:{
+        {metadata:{name:$name,uid:("uid-"+$name),generation:$gen,labels:{
             "k8s-app":"hostpath-provisioner",
             "kubevirt.io.hostpath-provisioner/storagePool":$pool}},
          spec:{replicas:$rep,template:{spec:{affinity:{nodeAffinity:{
@@ -101,18 +101,22 @@ echo; echo "2. A whole declared pool has no deployments at all"
 NewScenario
 Items > "${STATE_DIR}/deployments.json"
 Invoke; Check "zero pool deployments blocks the gate" 1 "$?"
-InDiag 'only 0 of 1 declared'; Assert "diagnostics say which pools are missing entirely" $?
+InDiag 'declared pool local has no deployment at all'; Assert "diagnostics name the missing pool" $?
 
 ###############################################################################
 echo; echo "3. A pre-restart replica supplies readiness while the new one is not up"
 NewScenario
-STALE="$(Items "$(PoolDeploy hpp-pool-local-node1 node1 local-hpp 5 5 1 2 1 1 1 0)" \
-               "$(PoolDeploy hpp-pool-local-node2 node2)" "$(PoolDeploy hpp-pool-local-node3 node3)")"
-DONE="$(Items "$(PoolDeploy hpp-pool-local-node1 node1)" \
-              "$(PoolDeploy hpp-pool-local-node2 node2)" "$(PoolDeploy hpp-pool-local-node3 node3)")"
-printf '%s' "${STALE}" > "${STATE_DIR}/deployments.json"
+STALE="$(Items "$(PoolDeploy hpp-pool-local-node1 node1 local-hpp 3 3 1 2 1 1 1 0)" \
+               "$(PoolDeploy hpp-pool-local-node2 node2 local-hpp 3 3)" "$(PoolDeploy hpp-pool-local-node3 node3 local-hpp 3 3)")"
+DONE="$(Items "$(PoolDeploy hpp-pool-local-node1 node1 local-hpp 3 3)" \
+              "$(PoolDeploy hpp-pool-local-node2 node2 local-hpp 3 3)" "$(PoolDeploy hpp-pool-local-node3 node3 local-hpp 3 3)")"
+# Seed at the pre-restart generation so the baseline is taken correctly;
+# the tick states below are the post-restart generation.
+Items "$(PoolDeploy hpp-pool-local-node1 node1)" "$(PoolDeploy hpp-pool-local-node2 node2)" \
+    "$(PoolDeploy hpp-pool-local-node3 node3)" > "${STATE_DIR}/deployments.json"
 cat > "${STATE_DIR}/tickimpl" <<EOF
 tick() {
+    (( \$1 == 1 )) && return 0   # pre-restart snapshot: leave the seed alone
     if (( \$1 <= 4 )); then printf '%s' '${STALE}' > "\${STATE_DIR}/deployments.json"
     else printf '%s' '${DONE}' > "\${STATE_DIR}/deployments.json"; fi
 }
@@ -123,12 +127,16 @@ InLog 'rollout incomplete'; Assert "the surviving old replica is reported" $?
 ###############################################################################
 echo; echo "4. A pool disappears mid-prep and comes back"
 NewScenario
-ALL3="$(Items "$(PoolDeploy hpp-pool-local-node1 node1)" "$(PoolDeploy hpp-pool-local-node2 node2)" \
-              "$(PoolDeploy hpp-pool-local-node3 node3)")"
-GAP="$(Items "$(PoolDeploy hpp-pool-local-node1 node1)" "$(PoolDeploy hpp-pool-local-node2 node2)")"
-printf '%s' "${ALL3}" > "${STATE_DIR}/deployments.json"
+ALL3="$(Items "$(PoolDeploy hpp-pool-local-node1 node1 local-hpp 3 3)" "$(PoolDeploy hpp-pool-local-node2 node2 local-hpp 3 3)" \
+              "$(PoolDeploy hpp-pool-local-node3 node3 local-hpp 3 3)")"
+GAP="$(Items "$(PoolDeploy hpp-pool-local-node1 node1 local-hpp 3 3)" "$(PoolDeploy hpp-pool-local-node2 node2 local-hpp 3 3)")"
+# Seed at the pre-restart generation so the baseline is taken correctly;
+# the tick states below are the post-restart generation.
+Items "$(PoolDeploy hpp-pool-local-node1 node1)" "$(PoolDeploy hpp-pool-local-node2 node2)" \
+    "$(PoolDeploy hpp-pool-local-node3 node3)" > "${STATE_DIR}/deployments.json"
 cat > "${STATE_DIR}/tickimpl" <<EOF
 tick() {
+    (( \$1 == 1 )) && return 0   # pre-restart snapshot: leave the seed alone
     if (( \$1 >= 3 && \$1 <= 7 )); then printf '%s' '${GAP}' > "\${STATE_DIR}/deployments.json"
     else printf '%s' '${ALL3}' > "\${STATE_DIR}/deployments.json"; fi
 }
@@ -169,11 +177,16 @@ Invoke; Check "no live CSI pod -> blocked rather than assumed complete" 1 "$?"
 InDiag 'expected pool set cannot be established'; Assert "diagnostics explain why" $?
 
 ###############################################################################
-echo; echo "8. Happy path"
+echo; echo "8. Happy path: a PVC-backed pool set restarts and rolls out"
 NewScenario
 Items "$(PoolDeploy hpp-pool-local-node1 node1)" "$(PoolDeploy hpp-pool-local-node2 node2)" \
     "$(PoolDeploy hpp-pool-local-node3 node3)" > "${STATE_DIR}/deployments.json"
 Invoke; Check "a complete, fully rolled out pool set passes" 0 "$?"
+test "$(grep -c 'rollout restart deployment/hpp-pool-' "${STATE_DIR}/rollouts.log")" = 3
+Assert "every pool deployment was actually restarted" $?
+jq -e '[.items[] | select(.metadata.name | startswith("hpp-pool-")) | .metadata.generation] | all(. > 2)' \
+    "${STATE_DIR}/deployments.json" >/dev/null
+Assert "each generation advanced past its pre-restart baseline" $?
 
 ###############################################################################
 echo; echo "10. A realistically large namespace"
@@ -205,6 +218,25 @@ InLog 'Argument list too long'; if (( $? == 0 )); then
 else
     printf '  PASS  no ARG_MAX failure in the log\n'; PASS=$(( PASS + 1 ))
 fi
+
+###############################################################################
+echo; echo "11. A declared pool is missing but a stale group covers every node"
+echo "    (the group count looks right; only name matching catches this)"
+NewScenario
+Items "$(PoolDeploy hpp-pool-old-node1 node1 old-hpp)" "$(PoolDeploy hpp-pool-old-node2 node2 old-hpp)" \
+    "$(PoolDeploy hpp-pool-old-node3 node3 old-hpp)" > "${STATE_DIR}/deployments.json"
+Invoke; Check "a stale group does not stand in for the declared pool" 1 "$?"
+InDiag 'declared pool local has no deployment at all'; Assert "diagnostics name the declared pool" $?
+
+###############################################################################
+echo; echo "12. The rollout restart fails on an already-ready deployment"
+echo "    (every other condition is satisfied on the old revision)"
+NewScenario
+Items "$(PoolDeploy hpp-pool-local-node1 node1)" "$(PoolDeploy hpp-pool-local-node2 node2)" \
+    "$(PoolDeploy hpp-pool-local-node3 node3)" > "${STATE_DIR}/deployments.json"
+touch "${STATE_DIR}/restart-fail"
+Invoke; Check "a failed restart stops prep instead of passing on the old revision" 1 "$?"
+InDiag 'could not restart HPP pool deployment'; Assert "diagnostics name the failed restart" $?
 
 ###############################################################################
 echo; echo "9. Guards still short-circuit on confirmed absence"
